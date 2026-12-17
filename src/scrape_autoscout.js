@@ -5,35 +5,44 @@
 //
 // Data source is __NEXT_DATA__ on the classic list page. AutoScout24 caps
 // pagination at 200 pages, so the search is split into price segments that are
-// halved until each fits. Progress is checkpointed after every page; kill and
-// rerun to resume.
+// halved until each fits. One full scrape per day: it collects into
+// raw_ads_as24.next.json, checkpointed after every page (kill and rerun to
+// resume the same day), and replaces raw_ads_as24.json only once every segment
+// is done. A blocked or unfinished run leaves the last complete scrape in place.
 //
 // Usage:
 //   node src/scrape_autoscout.js
-// Fresh run: delete data/raw_ads_as24.json and data/progress_as24.json first.
+// Start over today: delete data/progress_as24.json.
 const fs = require('fs');
 const path = require('path');
-const { runOnSite } = require('./browser');
+const { runOnSite, SiteStop } = require('./browser');
+const { writeFileAtomic } = require('./write_atomic');
 
 const { DATA } = require('./paths');
 const RAW = path.join(DATA, 'raw_ads_as24.json');
+const NEXT = path.join(DATA, 'raw_ads_as24.next.json');
 const PROGRESS = path.join(DATA, 'progress_as24.json');
 const BASE = 'https://www.autoscout24.de/lst/tesla';
 // same EU footprint mobile.de returns; Germany is what the model trains on
 const COUNTRIES = 'D,A,B,E,F,I,L,NL';
 const MAX_PAGES = 200;
+const TODAY = new Date().toLocaleDateString('sv-SE');
 
 fs.mkdirSync(DATA, { recursive: true });
 const ads = new Map();
-if (fs.existsSync(RAW)) {
-  for (const ad of JSON.parse(fs.readFileSync(RAW, 'utf8'))) ads.set(ad.id, ad);
-  console.log(`resumed with ${ads.size} ads`);
-}
-const progress = fs.existsSync(PROGRESS) ? JSON.parse(fs.readFileSync(PROGRESS, 'utf8')) : {};
+// { day, segments: { "min:max": { lastPage, done } }, done }
+let progress = fs.existsSync(PROGRESS) ? JSON.parse(fs.readFileSync(PROGRESS, 'utf8')) : {};
 
 function saveState() {
-  fs.writeFileSync(RAW, JSON.stringify([...ads.values()]));
-  fs.writeFileSync(PROGRESS, JSON.stringify(progress, null, 1));
+  writeFileAtomic(NEXT, JSON.stringify([...ads.values()]));
+  writeFileAtomic(PROGRESS, JSON.stringify(progress, null, 1));
+}
+
+// a list page, or the end of this run when it had no usable data
+async function listPage(visit, url) {
+  const page = await visit(url, extractList);
+  if (!page) throw new SiteStop('a list page had no data, the last complete scrape stays in place', false);
+  return page;
 }
 
 function searchUrl({ min, max, page }) {
@@ -109,45 +118,56 @@ function toAd(l) {
 
 async function scrapeSegment(visit, min, max) {
   const key = `${min}:${max}`;
-  if (progress[key]?.done) {
+  if (progress.segments[key]?.done) {
     console.log(`segment ${key} already done, skipping`);
     return;
   }
-  const first = await visit(searchUrl({ min, max, page: 1 }), extractList);
+  const first = await listPage(visit, searchUrl({ min, max, page: 1 }));
   console.log(`segment ${key} -> ${first.numberOfResults} results, ${first.numberOfPages} pages`);
   if (first.numberOfPages >= MAX_PAGES && max - min > 1) {
     const mid = Math.floor((min + max) / 2);
     await scrapeSegment(visit, min, mid);
     await scrapeSegment(visit, mid + 1, max);
-    progress[key] = { done: true };
+    progress.segments[key] = { done: true };
     saveState();
     return;
   }
   for (const l of first.listings) ads.set(`as24:${l.id}`, toAd(l));
-  const startPage = Math.max(2, (progress[key]?.lastPage || 1) + 1);
+  const startPage = Math.max(2, (progress.segments[key]?.lastPage || 1) + 1);
   for (let p = startPage; p <= first.numberOfPages; p++) {
-    const next = await visit(searchUrl({ min, max, page: p }), extractList);
+    const next = await listPage(visit, searchUrl({ min, max, page: p }));
     if (next.page !== p) {
-      console.log(`  ! asked page ${p}, got ${next.page} — stopping segment`);
-      break;
+      // the segment shrank since its first page: redo it from page 1 next run
+      delete progress.segments[key];
+      saveState();
+      throw new SiteStop(`asked page ${p} of ${key}, got ${next.page}: redoing that segment next run`, false);
     }
     const before = ads.size;
     for (const l of next.listings) ads.set(`as24:${l.id}`, toAd(l));
-    progress[key] = { lastPage: p };
+    progress.segments[key] = { lastPage: p };
     saveState();
     console.log(`  page ${p}/${first.numberOfPages}: +${ads.size - before} (total unique ${ads.size})`);
   }
-  progress[key] = { done: true };
+  progress.segments[key] = { done: true };
   saveState();
 }
 
 runOnSite('autoscout24', async (visit) => {
+  // the session is open, so starting today's scrape over can't lose anything
+  if (progress.day !== TODAY) progress = { day: TODAY, segments: {} };
+  else if (progress.done) return console.log(`today's AutoScout24 scrape is already complete (${RAW})`);
+  else if (fs.existsSync(NEXT)) for (const ad of JSON.parse(fs.readFileSync(NEXT, 'utf8'))) ads.set(ad.id, ad);
+  console.log(`scraping AutoScout24, ${ads.size} listings so far today`);
   try {
     // fixed Tesla-shaped bands; oversized ones are halved recursively
     const cuts = [0, 20000, 28000, 36000, 50000, 10000000];
     for (let i = 0; i < cuts.length - 1; i++) await scrapeSegment(visit, cuts[i] === 0 ? 0 : cuts[i] + 1, cuts[i + 1]);
+    saveState();
+    fs.renameSync(NEXT, RAW);
+    progress.done = true;
     console.log(`\nDONE: ${ads.size} unique listings in ${RAW}`);
   } finally {
-    saveState();
+    writeFileAtomic(PROGRESS, JSON.stringify(progress, null, 1));
+    if (!progress.done) saveState();
   }
 });

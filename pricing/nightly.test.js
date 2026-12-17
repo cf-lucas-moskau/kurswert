@@ -41,7 +41,7 @@ function recorder(failOn, blockOn) {
   await test('the real pipeline runs mobile.de first (newest, details, sweep), folds captures, then AutoScout24, label, train', () => {
     assert.deepStrictEqual(STEPS.map((s) => [s.name, s.site || null]), [
       ['value-newest', 'mobile.de'], ['details', 'mobile.de'], ['scrape', 'mobile.de'],
-      ['captures', null], ['reset-as24', null], ['scrape-as24', 'autoscout24'], ['label', null], ['train', null],
+      ['captures', null], ['scrape-as24', 'autoscout24'], ['label', null], ['train', null],
     ]);
   });
 
@@ -51,7 +51,7 @@ function recorder(failOn, blockOn) {
     const lines = [];
     const { ok, state } = await runNightly({ steps: STEPS, statePath, exec: r.exec, log: (l) => lines.push(l), now });
     assert.strictEqual(ok, true);
-    assert.deepStrictEqual(r.ran, ['value-newest', 'captures', 'reset-as24', 'scrape-as24', 'label', 'train']);
+    assert.deepStrictEqual(r.ran, ['value-newest', 'captures', 'scrape-as24', 'label', 'train']);
     assert.deepStrictEqual(state.blocked, { 'mobile.de': ['value-newest', 'details', 'scrape'] });
     assert.ok(state.finishedAt);
     assert.ok(lines.includes('step value-newest: mobile.de BLOCKED, partial results kept, skipping mobile.de until tomorrow'));
@@ -141,8 +141,7 @@ function recorder(failOn, blockOn) {
     const { log, planned } = dryRun(dir);
     assert.deepStrictEqual(planned, [
       'run node pricing/value_newest.js', 'run node src/fetch_details.js', 'run node src/scrape.js',
-      'run node pricing/fold_captures.js',
-      'delete raw_ads_as24.json, progress_as24.json', 'run node src/scrape_autoscout.js',
+      'run node pricing/fold_captures.js', 'run node src/scrape_autoscout.js',
       'run node pricing/label.js', 'run node pricing/train.js',
     ]);
     assert.match(log, /nightly \S+: 0 new on mobile.de, 0 new on AutoScout24, 0 deals \(0 among new cars\), 0 cars queued for labeling\n/);
@@ -157,8 +156,7 @@ function recorder(failOn, blockOn) {
     const { log, planned } = dryRun(dir);
     assert.deepStrictEqual(planned, [
       'skip node pricing/value_newest.js: mobile.de stopped us today (HTTP 403)',
-      'run node pricing/fold_captures.js',
-      'delete raw_ads_as24.json, progress_as24.json', 'run node src/scrape_autoscout.js',
+      'run node pricing/fold_captures.js', 'run node src/scrape_autoscout.js',
       'run node pricing/label.js', 'run node pricing/train.js',
     ]);
     assert.match(log, /step details: skipped, mobile.de blocked us earlier tonight/);

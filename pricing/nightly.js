@@ -7,7 +7,7 @@
 //
 // Resumable at two levels: each step's script checkpoints its own progress,
 // and <data>/nightly_state.json records finished steps, so a rerun after a
-// crash skips them (the resets in particular never run twice in one refresh).
+// crash skips them.
 // value-newest runs before details/label/train so the fresh arrivals it merges
 // get vetted in the same pass. ANTHROPIC_API_KEY comes from the environment or
 // <repo>/.env.local, so label runs via the API. Without it, label queues the unlabeled
@@ -35,7 +35,6 @@ const STEPS = [
   { name: 'scrape', script: 'src/scrape.js', site: 'mobile.de' },
   // the pages Lucas opened himself (extension/), whether or not mobile.de let us in
   { name: 'captures', script: 'pricing/fold_captures.js' },
-  { name: 'reset-as24', reset: ['raw_ads_as24.json', 'progress_as24.json'] },
   { name: 'scrape-as24', script: 'src/scrape_autoscout.js', site: 'autoscout24' },
   { name: 'label', script: 'pricing/label.js' },
   { name: 'train', script: 'pricing/train.js' },
@@ -115,10 +114,6 @@ function acquireLock(file) {
 }
 
 function execStep(step, logFile) {
-  if (step.reset) {
-    for (const f of step.reset) fs.rmSync(dataFile(f), { force: true });
-    return Promise.resolve('done');
-  }
   return new Promise((resolve) => {
     const child = spawn(process.execPath, [step.script], { cwd: ROOT, env: process.env, stdio: ['ignore', 'pipe', 'pipe'] });
     const out = fs.openSync(logFile, 'a');
@@ -152,7 +147,7 @@ async function main() {
   const dryExec = async (s) => {
     const stopped = s.site && siteToday(s.site).stopped;
     if (stopped) return log(`  would skip node ${s.script}: ${s.site} stopped us today (${stopped.reason})`), 'blocked';
-    log(`  would ${s.reset ? `delete ${s.reset.join(', ')}` : `run node ${s.script}`}`);
+    log(`  would run node ${s.script}`);
     return 'done';
   };
   const exec = dryRun ? dryExec : (s) => execStep(s, logFile);

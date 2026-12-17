@@ -54,7 +54,9 @@ npm run serve         # 7. dashboard at http://localhost:8080
 
 `npm run nightly` runs the whole refresh unattended (mobile.de value-newest,
 details and the next stretch of the sweep within the day's page budget, then
-the browser captures, AutoScout24, label, train), resumable via
+the browser captures, AutoScout24 (a full scrape that replaces
+`raw_ads_as24.json` only when complete, so a block keeps yesterday's), label,
+train), resumable via
 `data/nightly_state.json`. If a site blocks us, its remaining steps are skipped
 (logged, in the summary line) and the rest still runs; it resumes next night.
 It logs to `data/nightly.log` with a one-line summary at the end. It reads
@@ -68,12 +70,17 @@ unfinished run; `--only=captures,train` runs just those steps.
 mobile.de data mainly comes from Lucas's own browsing: the extension in
 `extension/` (install: `extension/README.md`) reads the listing data of the
 mobile.de pages he opens and posts it to `/api/capture` on the dashboard
-server (Tailscale and localhost only), which stores it in `data/captures/`.
-The nightly's `captures` step (`npm run fold-captures`) folds it into
-`raw_ads.json` / `raw_details.json`, newest observation per ad id wins, and
-logs `mobile.de: N listings from captures`. A listing last seen through a
-capture (`viaCapture`) and unseen for 14 days is taken as sold and dropped. The extension never makes requests
-or clicks of its own; keep it that way.
+server, which takes it only from Tailscale or localhost and only from the
+extension's own origin (its id is pinned by the `key` in the manifest; curl
+without an Origin works on localhost). Only Tesla listings with well-typed
+fields are kept, in `data/captures/<day>.jsonl`. The nightly's `captures` step
+(`npm run fold-captures`) folds the last 14 days into `raw_ads.json` /
+`raw_details.json` (newest observation per ad id wins), drops any mobile.de
+listing nobody has seen for 14 days as sold (scraped or captured alike; the
+sweep itself never deletes), deletes older capture files, takes a captured
+"newest first" results page as the New-arrivals order, and logs
+`mobile.de: N listings from captures`. The extension never makes requests or
+clicks of its own; keep it that way.
 
 Steps 2 and 3 are the data-quality layer and are the slowest. Steps 4-7 are fast
 and safe to re-run anytime. `npm run evaluate` prints the engine's accuracy;

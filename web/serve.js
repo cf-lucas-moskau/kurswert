@@ -92,31 +92,46 @@ function todayIds() {
 
 // POST /api/capture  { url, flight } -> { kind, listings, today }
 // GET  /api/capture  -> { today }
+// Writes only from the extension's origin, or from this machine without one.
 function capture(req, res) {
-  if (!Captures.fromTailnet(req.socket.remoteAddress)) return json(res, 403, { error: 'captures are accepted over Tailscale only' });
+  const address = req.socket.remoteAddress;
+  if (!Captures.fromTailnet(address)) return json(res, 403, { error: 'captures are accepted over Tailscale only' });
   if (req.method === 'GET') return json(res, 200, { today: todayIds().size });
   if (req.method !== 'POST') return json(res, 405, { error: 'POST a capture' });
+  if (!Captures.allowedWriter(req.headers.origin, address)) return json(res, 403, { error: 'captures are accepted from the Kurswert extension only' });
+  const tooBig = () => {
+    res.writeHead(413, { 'Content-Type': 'application/json', Connection: 'close' })
+      .end(JSON.stringify({ error: `capture over ${Captures.MAX_BYTES} bytes` }), () => req.destroy());
+  };
+  if (Number(req.headers['content-length']) > Captures.MAX_BYTES) return tooBig();
   const chunks = [];
   let size = 0;
   req.on('data', (c) => {
     size += c.length;
-    if (size <= Captures.MAX_BYTES) chunks.push(c);
+    if (size <= Captures.MAX_BYTES) return chunks.push(c);
+    req.removeAllListeners('data').removeAllListeners('end');
+    req.pause();
+    tooBig();
   });
   req.on('end', () => {
-    if (size > Captures.MAX_BYTES) return json(res, 413, { error: `capture over ${Captures.MAX_BYTES} bytes` });
-    let body;
-    try { body = JSON.parse(Buffer.concat(chunks).toString('utf8')); } catch { return json(res, 400, { error: 'body must be JSON' }); }
-    const record = Captures.toRecord(body, new Date().toISOString());
-    if (record.error) return json(res, 422, { error: record.error });
-    Captures.append(CAPTURES, record);
-    const ids = todayIds();
-    for (const id of Captures.idsOf(record)) ids.add(id);
-    json(res, 200, { kind: record.kind, listings: Captures.idsOf(record).length, today: ids.size });
+    try {
+      let body;
+      try { body = JSON.parse(Buffer.concat(chunks).toString('utf8')); } catch { return json(res, 400, { error: 'body must be JSON' }); }
+      const record = Captures.toRecord(body, new Date().toISOString());
+      if (record.error) return json(res, 422, { error: record.error });
+      Captures.append(CAPTURES, record);
+      const ids = todayIds();
+      for (const id of Captures.idsOf(record)) ids.add(id);
+      json(res, 200, { kind: record.kind, listings: Captures.idsOf(record).length, today: ids.size });
+    } catch (e) {
+      console.error(`capture failed: ${e.stack || e}`);
+      if (!res.headersSent) json(res, 500, { error: 'capture could not be stored' });
+    }
   });
+  req.on('error', () => null);
 }
 
-http
-  .createServer((req, res) => {
+function route(req, res) {
     const rel = decodeURIComponent(req.url.split('?')[0]);
     if (rel === '/api/config') return json(res, 200, { offers: OFFERS });
     if (rel === '/api/capture') return capture(req, res);
@@ -135,5 +150,16 @@ http
       res.writeHead(200, { 'Content-Type': TYPES[path.extname(file)] || 'application/octet-stream' });
       res.end(data);
     });
+}
+
+// one bad request (a malformed URL, a broken capture) never takes the dashboard down
+http
+  .createServer((req, res) => {
+    try {
+      route(req, res);
+    } catch (e) {
+      console.error(`${req.method} ${req.url} failed: ${e.stack || e}`);
+      if (!res.headersSent) json(res, 500, { error: 'internal error' });
+    }
   })
   .listen(PORT, HOST, () => console.log(`dealer dashboard: http://${HOST}:${PORT} (offers ${OFFERS ? 'on' : 'off'}, data ${dataFile('')})`));

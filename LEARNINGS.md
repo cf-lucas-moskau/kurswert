@@ -25,7 +25,9 @@ What `src/browser.js` does now, and what we deliberately do not do:
 - No `--disable-blink-features=AutomationControlled`: `navigator.webdriver` stays true, so the site can see it is automated. AutoScout24 serves it normally (verified 2026-12-17, 6 pages).
 - One tab, start page first, 6-14s per page on mobile.de plus a 45-120s break every 10-20 pages.
 - A daily page budget per site (`MOBILE_PAGES_PER_DAY`, default 100; `AS24_PAGES_PER_DAY`, default unlimited), shared by every script through `<data>/site_sessions.json`.
-- On a 403 or 429 that survives one reload 30s later, a challenge, or a page without listing data: screenshot to `<data>/fail-<site>-*.png`, mark the site stopped for the day, exit 75. No further retries, no new profiles. The nightly skips that site's remaining steps and carries on.
+- On a 403 or 429 that survives one reload 30s later, or a challenge page: screenshot to `<data>/fail-<site>-*.png`, mark the site stopped for the day, exit 75. No further retries, no new profiles. The nightly skips that site's remaining steps and carries on.
+- A 5xx or timeout is tried once more; a page that still fails, or answers 200 without listing data (a removed ad, say), is only skipped. The sweep ends that run and resumes there; details tries the ad on the next run and counts it gone after 3 such runs.
+- Every request, retries included, is checked against the day's stop flag and budget first, and `site_sessions.json` is re-read and written atomically on every change, so a manual run next to the nightly adds up instead of overwriting.
 - Out of bounds: proxies or IP rotation, stealth or fingerprint plugins, CAPTCHA solving, anything else that hides automation. If the site blocks the honest version, report it; don't escalate.
 
 ## The A/B test trap
@@ -67,7 +69,7 @@ Note: results include EU-wide inventory, not just Germany. Filter on the country
 
 - Both scrapers checkpoint after every page/ad and resume on rerun. Kill them freely.
 - Expect a listing count drift of a few ads over a run (listings appear/disappear live).
-- At human pace a mobile.de page costs ~15-20s on average including breaks, so the default 100-page day is about half an hour. A full sweep is ~100 search pages and spans about two nights next to value-newest and the new cars' detail pages; `scrape.js` drops listings a completed sweep never saw.
+- At human pace a mobile.de page costs ~15-20s on average including breaks, so the default 100-page day is about half an hour. A full sweep is ~100 search pages and spans about two nights next to value-newest and the new cars' detail pages (details leave 40 pages of the day for the sweep). The sweep never deletes: a car whose price moved into a band already done would look sold. The nightly's captures step drops any listing nobody has seen for 14 days instead.
 - Raw JSON is kept (`data/raw_ads.json`, `data/raw_details.json`) so CSV columns can be changed without re-scraping.
 - Chrome windows are visible while scraping (headless gets blocked). Don't interact with them.
 

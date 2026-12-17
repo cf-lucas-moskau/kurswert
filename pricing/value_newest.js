@@ -16,7 +16,8 @@
 // train.js overwrites it with the fully-vetted version once labels exist.
 // Requires a trained model (model.json in the data dir).
 const fs = require('fs');
-const { runOnSite } = require('../src/browser');
+const { runOnSite, SiteStop } = require('../src/browser');
+const { writeFileAtomic } = require('../src/write_atomic');
 const { extractSrp } = require('../src/mobile_parse');
 const { valuate } = require('./engine');
 const { featurize } = require('./features');
@@ -27,6 +28,11 @@ const { dataFile } = require('../src/paths');
 
 const MAKE_ID = process.env.MAKE_ID || '135';
 const PAGES = parseInt(process.env.PAGES || '3', 10);
+if (!fs.existsSync(dataFile('model.json'))) {
+  // a fresh data dir: train builds the first model from scrapes or captures
+  console.log('value-newest: no model.json yet, skipping until train has run once');
+  process.exit(0);
+}
 const model = JSON.parse(fs.readFileSync(dataFile('model.json'), 'utf8'));
 
 function newestUrl(page) {
@@ -44,9 +50,18 @@ runOnSite('mobile.de', async (visit) => {
   const out = [];
   let rank = 0; // position in the newest-first (sb=doc) ordering = listing recency
   const seenAt = new Date().toISOString();
+  // a budget stop or block mid-way keeps the pages already read
+  let stopped = null;
   for (let pg = 1; pg <= PAGES; pg++) {
-    const { items } = (await visit(newestUrl(pg), extractSrp)).searchResults;
-    for (const ad of items) {
+    let page;
+    try {
+      page = await visit(newestUrl(pg), extractSrp);
+    } catch (e) {
+      if (!(e instanceof SiteStop)) throw e;
+      stopped = e;
+      break;
+    }
+    for (const ad of page?.searchResults.items || []) {
       if (!ad.id || seen.has(ad.id)) continue;
       seen.add(ad.id);
       const v = valuate(model, ad, 0.15);
@@ -67,7 +82,11 @@ runOnSite('mobile.de', async (visit) => {
         ...v,
       });
     }
-    console.log(`page ${pg}: ${out.length} valued so far`);
+    console.log(`page ${pg}: ${page ? `${out.length} valued so far` : 'no data, skipped'}`);
+  }
+  if (!out.length) {
+    if (stopped) throw stopped;
+    return console.log('no fresh listings read, newest.json unchanged');
   }
   // record first-seen dates; mark which are brand-new to us this run
   const { map: seenMap, isNew } = firstSeen.stamp(out.map((l) => l.id));
@@ -90,7 +109,7 @@ runOnSite('mobile.de', async (visit) => {
     if (i == null) { existing.push(ad); indexById.set(ad.id, existing.length - 1); addedRaw++; }
     else { existing[i] = ad; updated++; } // refresh a re-seen ad (price may have changed)
   }
-  fs.writeFileSync(RAW, JSON.stringify(existing));
+  writeFileAtomic(RAW, JSON.stringify(existing));
   // fresh prices straight from mobile.de — a re-seen car with a new price
   // becomes a price-drop signal. Observed only after raw_ads was written, so
   // a crash in the merge can't leave history ahead of the dataset.
@@ -104,6 +123,7 @@ runOnSite('mobile.de', async (visit) => {
     JSON.stringify({ fetchedAt: today, ids: out.map((l) => l.id) }));
   console.log(`merged ${addedRaw} new + refreshed ${updated} known listings in data/raw_ads.json (${existing.length} total)`);
   console.log('next: npm run details && npm run label && npm run train  (fully vets the new arrivals)');
+  if (stopped) throw stopped;
 });
 
 function listingFields(ad) {
