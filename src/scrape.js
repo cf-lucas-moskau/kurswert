@@ -66,10 +66,22 @@ function searchUrl({ min, max, page }) {
   return `${BASE}?${params.toString()}`;
 }
 
-// a results page, or the end of this run when the page had no usable data
+const PAGE_TRIES = 3;
+
+// a results page, or null when it had no usable data (5xx, or no results in it)
+async function tryResults(visit, url) {
+  try {
+    return await visit(url, extractSrp);
+  } catch (e) {
+    if (e.noData) return null;
+    throw e;
+  }
+}
+
+// a page the sweep can't do without (a segment's first page): no data ends the run
 async function results(visit, url) {
-  const page = await visit(url, extractSrp);
-  if (!page) throw new SiteStop('a results page had no data, resuming there next run', false);
+  const page = await tryResults(visit, url);
+  if (!page) throw new SiteStop('a first results page had no data, resuming there next run', false);
   return page;
 }
 
@@ -103,7 +115,21 @@ async function scrapeSegment(visit, min, max) {
     await scrapeSegment(visit, mid + 1, max);
   } else {
     for (let p = seg.lastPage + 1; p <= seg.numPages; p++) {
-      const next = (await results(visit, searchUrl({ min, max, page: p }))).searchResults;
+      const page = await tryResults(visit, searchUrl({ min, max, page: p }));
+      if (!page) {
+        // end the run and come back to this page; after PAGE_TRIES runs move past it
+        seg.misses = (seg.misses || 0) + 1;
+        if (seg.misses < PAGE_TRIES) {
+          saveState();
+          throw new SiteStop(`page ${p} of p=${key} had no data (${seg.misses}/${PAGE_TRIES}), resuming there next run`, false);
+        }
+        console.log(`  page ${p} of p=${key} had no data in ${PAGE_TRIES} runs, skipping it`);
+        Object.assign(seg, { misses: 0, lastPage: p });
+        saveState();
+        continue;
+      }
+      seg.misses = 0;
+      const next = page.searchResults;
       if (next.page !== p) {
         // the segment shrank since its first page: redo it from page 1 next run
         progress.segments[key] = {};

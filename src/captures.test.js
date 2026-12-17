@@ -118,7 +118,7 @@ const rawListing = (over = {}) => ({
     ];
     const now = new Date('2026-12-18T12:00:00.000Z');
     const first = Captures.fold(records, scraped, {}, { now });
-    assert.deepStrictEqual(first.counts, { listings: 1, added: 1, refreshed: 0, detailPages: 1, expired: 0, stamped: 0 });
+    assert.deepStrictEqual(first.counts, { listings: 1, added: 1, refreshed: 0, detailPages: 1, expired: 0, expiryHeld: 0, stamped: 0 });
     assert.deepStrictEqual(first.rawAds.map((a) => [a.id, a.price?.grossAmount ?? null, a.seenAt]), [
       [7, null, '2026-12-18T01:00:00.000Z'], // the nightly scrape saw it later than the capture
       [9, null, '2026-12-10T01:00:00.000Z'],
@@ -126,7 +126,7 @@ const rawListing = (over = {}) => ({
     ]);
     assert.deepStrictEqual(first.details[445566001], { id: 445566001, htmlDescription: 'x', capturedAt: '2026-12-17T20:05:00.000Z' });
     const again = Captures.fold(records, first.rawAds, first.details, { now });
-    assert.deepStrictEqual(again.counts, { listings: 0, added: 0, refreshed: 0, detailPages: 0, expired: 0, stamped: 0 });
+    assert.deepStrictEqual(again.counts, { listings: 0, added: 0, refreshed: 0, detailPages: 0, expired: 0, expiryHeld: 0, stamped: 0 });
     assert.deepStrictEqual(again.rawAds, first.rawAds);
   });
 
@@ -152,6 +152,27 @@ const rawListing = (over = {}) => ({
     const later = Captures.fold([], early.rawAds, {}, { now: new Date('2026-12-16T09:00:00.000Z') }); // id 1 last seen 15 days ago
     assert.deepStrictEqual([later.rawAds.map((a) => a.id), later.counts.expired], [[4, 2], 1]);
     assert.deepStrictEqual(at('2026-12-16T09:00:00.000Z').rawAds.map((a) => a.id), [4, 2]);
+  });
+
+  await test('a long block without browsing expires nothing; expiry resumes once most of the market is seen again', () => {
+    const market = Array.from({ length: 100 }, (_, i) => ({ id: i + 1, attr: {}, seenAt: '2026-12-01T02:00:00.000Z' }));
+    const now = new Date('2026-12-30T12:00:00.000Z'); // four weeks of 403s, nobody browsing
+    const blocked = Captures.fold([], market, {}, { now });
+    assert.deepStrictEqual([blocked.rawAds.length, blocked.counts.expired, blocked.counts.expiryHeld], [100, 0, 100]);
+    const glance = { capturedAt: '2026-12-30T10:00:00.000Z', url: SEARCH_URL, kind: 'search', ads: market.slice(0, 20).map(({ id }) => ({ id, attr: {} })) };
+    const browsed = Captures.fold([glance], market, {}, { now }); // a short look: 20 of 100 seen
+    assert.deepStrictEqual([browsed.rawAds.length, browsed.counts.expired, browsed.counts.expiryHeld], [100, 0, 80]);
+    const sweep = { ...glance, ads: market.slice(0, 60).map(({ id }) => ({ id, attr: {} })) };
+    const swept = Captures.fold([sweep], market, {}, { now }); // most of the market seen again
+    assert.deepStrictEqual([swept.rawAds.length, swept.counts.expired, swept.counts.expiryHeld], [60, 40, 0]);
+  });
+
+  await test('only page 1 of all Teslas newest-first counts as the new-arrivals order', () => {
+    const base = 'https://suchen.mobile.de/fahrzeuge/search.html?dam=false&isSearchRequest=true&ms=135%3B%3B%3B&ref=srp&sb=doc&od=down&vc=Car';
+    assert.deepStrictEqual([
+      base, `${base}&pageNumber=1`, `${base}&pageNumber=2`, base.replace('ms=135%3B%3B%3B', 'ms=135%3B2%3B%3B'),
+      `${base}&p=%3A30000`, `${base}&fr=2021%3A`, base.replace('dam=false', 'dam=true'), base.replace('od=down', 'od=up'), 'not a url',
+    ].map(Captures.isAllNewestFirst), [true, true, false, false, false, false, false, false, false]);
   });
 
   await test('a captured newest-first page becomes the new-arrivals order when it is newer than value-newest\'s', () => {

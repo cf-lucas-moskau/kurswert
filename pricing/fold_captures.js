@@ -23,6 +23,7 @@ if (counts.detailPages) writeFileAtomic(dataFile('raw_details.json'), JSON.strin
 if (newest) writeFileAtomic(dataFile('newest_ids.json'), JSON.stringify(newest));
 console.log(`mobile.de: ${counts.listings} listings from captures (${counts.added} new, ${counts.refreshed} refreshed), ` +
   `${counts.detailPages} listing pages, ${counts.expired} listings expired after ${Captures.EXPIRE_DAYS} days unseen, ` +
+  (counts.expiryHeld ? `expiry held for ${counts.expiryHeld} unseen listings (under ${Captures.MIN_COVERAGE * 100}% of the market seen in ${Captures.EXPIRE_DAYS} days), ` : '') +
   `from ${records.length} captured pages in the last ${Captures.EXPIRE_DAYS} days` +
   (newest ? `; new-arrivals order from a captured newest-first page (${newest.ids.length} cars)` : '') +
   (pruned.length ? `; deleted ${pruned.length} capture files older than ${Captures.EXPIRE_DAYS} days` : ''));
