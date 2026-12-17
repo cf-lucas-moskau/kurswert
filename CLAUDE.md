@@ -77,8 +77,10 @@ fields are kept, in `data/captures/<day>.jsonl`. The nightly's `captures` step
 (`npm run fold-captures`) folds the last 14 days into `raw_ads.json` /
 `raw_details.json` (newest observation per ad id wins), drops any mobile.de
 listing nobody has seen for 14 days as sold (scraped or captured alike; the
-sweep itself never deletes), deletes older capture files, takes a captured
-"newest first" results page as the New-arrivals order, and logs
+sweep itself never deletes) as long as at least half the listings were seen
+in that time (otherwise it logs "expiry held"), deletes older capture files,
+takes a captured page 1 of all Teslas "newest first" as the New-arrivals
+order, and logs
 `mobile.de: N listings from captures`. The extension never makes requests or
 clicks of its own; keep it that way.
 

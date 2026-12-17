@@ -6,13 +6,15 @@
 //
 // What a page load can come to:
 //   data      what extractFn read from the page
-//   null      this page is unusable (5xx twice, or 200 without listing data):
-//             the caller skips it and retries on a later run
+//   null      transient: 5xx or no response, twice. Skip it, try again later.
+//   noData    thrown with .noData: the site's own page (its app rendered) but
+//             without listing data, e.g. a removed ad answered with 200
 //   gone      404/410, thrown with .gone: the listing was removed
-//   SiteStop  403/429 after one reload, or a challenge page: the site is
-//             stopped for the day in site_sessions.json (blocked), or the
-//             day's page budget is used (not blocked). No new profiles, no
-//             backoff loops. See LEARNINGS.md.
+//   SiteStop  403/429 after one reload, or a soft block (a 200 that isn't the
+//             site's own page, or a challenge title): the site is stopped for
+//             the day in site_sessions.json (blocked); or the day's page
+//             budget is used (not blocked). No new profiles, no backoff
+//             loops. See LEARNINGS.md.
 const { chromium } = require('playwright');
 const path = require('path');
 const { DATA, dataFile } = require('./paths');
@@ -21,6 +23,7 @@ const sessions = require('./site_session');
 const SITES = {
   'mobile.de': {
     start: 'https://www.mobile.de/',
+    appPage: `[...document.querySelectorAll('script:not([src])')].some((s) => s.textContent.startsWith('self.__next_f.push('))`,
     pause: [6000, 14000],
     breakEvery: [10, 20],
     breakMs: [45000, 120000],
@@ -28,6 +31,7 @@ const SITES = {
   },
   autoscout24: {
     start: 'https://www.autoscout24.de/',
+    appPage: `Boolean(document.getElementById('__NEXT_DATA__'))`,
     pause: [3000, 6000],
     breakEvery: null,
     pagesPerDay: Number(process.env.AS24_PAGES_PER_DAY || Infinity),
@@ -54,10 +58,11 @@ const launchChrome = (profileDir) => chromium.launchPersistentContext(profileDir
   locale: 'de-DE',
 });
 
-// reserve: pages of today's budget this run leaves for later steps
+// reserve: pages of today's budget this run leaves for later steps (at most half)
 async function openSite(site, { reserve = 0, launch = launchChrome, sleep = wait } = {}) {
   const cfg = SITES[site];
-  const limit = cfg.pagesPerDay - reserve;
+  // a reserve never takes more than half the day, so a small budget still runs every step
+  const limit = cfg.pagesPerDay - Math.min(reserve, Math.floor(cfg.pagesPerDay / 2));
   const check = (s) => {
     if (s.stopped) throw new SiteStop(`stopped today (${s.stopped.reason}), resuming tomorrow`, true);
     if (s.pages >= limit) throw new SiteStop(`page budget for this run used (${s.pages}/${limit} pages today), resuming tomorrow`, false);
@@ -128,9 +133,12 @@ async function openSite(site, { reserve = 0, launch = launchChrome, sleep = wait
     const result = await page.evaluate(extractFn).catch(() => null);
     if (result) return result;
     const title = await page.title().catch(() => '');
-    if (CHALLENGE.test(title)) throw await stop(`challenge page ("${title}")`, url);
-    console.log(`  no listing data on ${url} (title "${title}"), skipping`);
-    return null;
+    // a bot interstitial doesn't render the site's own app, whatever its title
+    const isApp = await page.evaluate(cfg.appPage).catch(() => false);
+    if (CHALLENGE.test(title) || !isApp) throw await stop(`soft block: 200 without the site's page ("${title}")`, url);
+    const err = new Error(`no listing data on ${url} (title "${title}")`);
+    err.noData = true;
+    throw err;
   }
 
   try {

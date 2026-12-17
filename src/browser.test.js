@@ -25,7 +25,9 @@ async function test(name, fn) {
 
 const START = 'https://www.mobile.de/';
 // A fake Chrome. replies[url] is the list of answers to successive loads:
-// a status, 'timeout', or { status, data, title }. Unlisted urls answer 200 with data.
+// a status, 'timeout', or { status, data, title, app }. Unlisted urls answer
+// 200 with data. app: whether the page is the site's own (rendered its app).
+// Tests pass 'e' as the extractor; any other expression is the app check.
 function fakeChrome(replies = {}) {
   const loads = [];
   const sleeps = [];
@@ -39,7 +41,7 @@ function fakeChrome(replies = {}) {
       return { status: () => current.status };
     },
     waitForFunction: async () => null,
-    evaluate: async () => current.data ?? null,
+    evaluate: async (expr) => (expr === 'e' ? current.data ?? null : current.app ?? true),
     title: async () => current.title ?? 'mobile.de',
     screenshot: async () => null,
     getByRole: () => ({ first: () => ({ click: async () => null }) }),
@@ -99,21 +101,27 @@ const rejects = async (promise) => {
     assert.deepStrictEqual([stop.blocked, chrome.loads, sessions.today('mobile.de').pages], [true, [START], 3]);
   });
 
-  await test('a challenge page stops the site; a page without data or two 5xx only skip that page', async () => {
+  await test('the site\'s own page without data throws noData; two 5xx only skip the page; neither stops the site', async () => {
     const chrome = fakeChrome({
       'https://x/empty': [{ status: 200, title: 'Tesla Model 3 - nicht mehr verfügbar' }],
       'https://x/5xx': [503, 502],
       'https://x/once': [500, { status: 200, data: { ok: 2 } }],
-      'https://x/challenge': [{ status: 200, title: 'Zugriff verweigert / Access denied' }],
     });
     const { visit } = await open(chrome);
-    assert.strictEqual(await visit('https://x/empty', 'e'), null);
+    const empty = await rejects(visit('https://x/empty', 'e'));
+    assert.deepStrictEqual([empty.noData, empty instanceof SiteStop], [true, false]);
     assert.strictEqual(await visit('https://x/5xx', 'e'), null);
     assert.deepStrictEqual(await visit('https://x/once', 'e'), { ok: 2 });
     assert.deepStrictEqual(sessions.today('mobile.de'), { day: new Date().toLocaleDateString('sv-SE'), pages: 6, stopped: null });
-    fs.rmSync(path.join(process.env.KURSWERT_DATA, 'site_sessions.json'));
-    const stop = await rejects((await open(chrome)).visit('https://x/challenge', 'e'));
-    assert.deepStrictEqual([stop.blocked, sessions.today('mobile.de').stopped.reason], [true, 'challenge page ("Zugriff verweigert / Access denied")']);
+  });
+
+  await test('a 200 that isn\'t the site\'s own page stops the site as a soft block, whatever its title', async () => {
+    for (const [reply, title] of [[{ status: 200, title: 'mobile.de', app: false }, 'mobile.de'], [{ status: 200, title: 'Access denied' }, 'Access denied']]) {
+      fs.rmSync(path.join(process.env.KURSWERT_DATA, 'site_sessions.json'), { force: true });
+      const chrome = fakeChrome({ 'https://x/a': [reply] });
+      const stop = await rejects((await open(chrome)).visit('https://x/a', 'e'));
+      assert.deepStrictEqual([stop.blocked, sessions.today('mobile.de').stopped.reason], [true, `soft block: 200 without the site's page ("${title}")`]);
+    }
   });
 
   await test('404 and 410 throw gone; a timeout is retried once', async () => {
@@ -133,12 +141,27 @@ const rejects = async (promise) => {
     assert.deepStrictEqual([stop.blocked, chrome.loads.length, sessions.today('mobile.de').pages], [false, 6, 6]);
   });
 
-  await test('a reserve leaves pages of the day for later steps', async () => {
+  await test('a reserve leaves pages of the day for later steps, but never more than half', async () => {
     const chrome = fakeChrome();
-    const { visit } = await open(chrome, { reserve: 4 });
-    await visit('https://x/1', 'e');
-    const stop = await rejects(visit('https://x/2', 'e'));
-    assert.deepStrictEqual([stop.message, sessions.today('mobile.de').pages], ['page budget for this run used (2/2 pages today), resuming tomorrow', 2]);
+    const { visit } = await open(chrome, { reserve: 2 });
+    for (let i = 1; i <= 3; i++) await visit(`https://x/${i}`, 'e');
+    const stop = await rejects(visit('https://x/4', 'e'));
+    assert.deepStrictEqual([stop.message, sessions.today('mobile.de').pages], ['page budget for this run used (4/4 pages today), resuming tomorrow', 4]);
+    fs.rmSync(path.join(process.env.KURSWERT_DATA, 'site_sessions.json'));
+    const big = await open(fakeChrome(), { reserve: 40 }); // more than the 6-page day
+    await big.visit('https://x/1', 'e');
+    await big.visit('https://x/2', 'e');
+    assert.strictEqual((await rejects(big.visit('https://x/3', 'e'))).message, 'page budget for this run used (3/3 pages today), resuming tomorrow');
+  });
+
+  await test('two processes writing the session at once both get counted', async () => {
+    const { spawn } = require('child_process');
+    const script = `const s = require(${JSON.stringify(path.join(__dirname, 'site_session.js'))});
+      for (let i = 0; i < 200; i++) s.update('autoscout24', (x) => ({ ...x, pages: x.pages + 1 }));`;
+    const run = () => new Promise((resolve, reject) => spawn(process.execPath, ['-e', script], { env: process.env, stdio: 'inherit' })
+      .on('exit', (code) => (code === 0 ? resolve() : reject(new Error(`writer exited ${code}`)))));
+    await Promise.all([run(), run(), run()]);
+    assert.strictEqual(sessions.today('autoscout24').pages, 600);
   });
 
   await test('runOnSite exits 75 on a block, 0 on the budget, and always closes Chrome', async () => {

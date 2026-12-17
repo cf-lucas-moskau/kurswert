@@ -12,6 +12,7 @@ const { parseSrp, parseVip, slimDetail } = require('./mobile_parse');
 
 const MAX_BYTES = 8 * 1024 * 1024;
 const EXPIRE_DAYS = 14;
+const MIN_COVERAGE = 0.5; // share of listings seen within EXPIRE_DAYS before any expire
 const MOBILE_URL = /^https:\/\/(suchen|www)\.mobile\.de\//;
 // the extension's id, pinned by the "key" in extension/manifest.json
 const EXTENSION_ORIGIN = 'chrome-extension://mddknngegebljncnfikbgiddoejeckhe';
@@ -109,12 +110,26 @@ function prune(dir, now = new Date()) {
 // newest observation time of a stored detail entry (fetched, captured or gone)
 const detailTime = (d) => d?.capturedAt || d?.fetchedAt || d?.goneAt || '';
 
+// filters that narrow a search; a page with any of them is not "all newest"
+const FILTERS = ['p', 'fr', 'ml', 'pw', 'c', 'ft', 'tr', 'ecol', 'cn', 'zip', 'zipr', 'sld', 'dam', 'st', 'bat', 'pvo', 'sc', 'door'];
+
+// page 1 of all Teslas, most recently listed first, with no filter: the same
+// search value-newest reads (dam=false there just hides damaged cars)
+function isAllNewestFirst(url) {
+  let q;
+  try { q = new URL(url).searchParams; } catch { return false; }
+  return q.get('sb') === 'doc' && q.get('od') === 'down' && q.get('ms') === '135;;;'
+    && (q.get('pageNumber') ?? '1') === '1'
+    && FILTERS.every((f) => !q.has(f) || (f === 'dam' && q.get(f) === 'false'));
+}
+
 // Folds records into the scraped data and expires stale listings. Search ads
 // carry seenAt (scrape, value-newest, captures alike); a listing page captured
-// later also counts as a sighting of a known ad. Any ad nobody has seen for
-// EXPIRE_DAYS is taken as sold and dropped; an ad from before seenAt existed
-// is stamped now and gets the same 14 days. newestFetchedAt is the day of
-// newest_ids.json: a later captured "newest first" results page replaces it.
+// later also counts as a sighting of a known ad. An ad nobody has seen for
+// EXPIRE_DAYS is taken as sold and dropped, but only while at least
+// MIN_COVERAGE of the listings were seen in that time; an ad from before seenAt
+// existed is stamped now and gets the same 14 days. newestFetchedAt is the day
+// of newest_ids.json: a later captured page of all Teslas newest-first replaces it.
 function fold(records, rawAds, details, { now = new Date(), newestFetchedAt = '' } = {}) {
   const cutoff = cutoffOf(now).toISOString();
   const nowIso = now.toISOString();
@@ -133,8 +148,7 @@ function fold(records, rawAds, details, { now = new Date(), newestFetchedAt = ''
         byId.set(ad.id, { ...ad, seenAt: r.capturedAt });
         listings.add(ad.id);
       }
-      const sort = r.url ? new URL(r.url).searchParams : new URLSearchParams();
-      if (sort.get('sb') === 'doc' && sort.get('od') === 'down' && r.capturedAt.slice(0, 10) > newestFetchedAt) {
+      if (isAllNewestFirst(r.url) && r.capturedAt.slice(0, 10) > newestFetchedAt) {
         newest = { fetchedAt: r.capturedAt.slice(0, 10), ids: r.ads.map((a) => a.id) };
       }
       continue;
@@ -150,18 +164,25 @@ function fold(records, rawAds, details, { now = new Date(), newestFetchedAt = ''
       pages.add(r.ad.id);
     }
   }
-  let expired = 0;
-  for (const [id, ad] of byId) if (ad.seenAt < cutoff) { byId.delete(id); expired++; }
+  // Unseen for 14 days means sold only while the market is being watched: if
+  // under MIN_COVERAGE of the listings were seen in that time (mobile.de blocks
+  // the scraper and nobody browsed), nothing expires.
+  const stale = [...byId.values()].filter((ad) => ad.seenAt < cutoff);
+  const covered = (byId.size - stale.length) >= MIN_COVERAGE * byId.size;
+  if (covered) for (const ad of stale) byId.delete(ad.id);
   const added = [...listings].filter((id) => !before.has(id)).length;
   return {
     rawAds: [...byId.values()],
     details: outDetails,
     newest,
-    counts: { listings: listings.size, added, refreshed: listings.size - added, detailPages: pages.size, expired, stamped },
+    counts: {
+      listings: listings.size, added, refreshed: listings.size - added, detailPages: pages.size,
+      expired: covered ? stale.length : 0, expiryHeld: covered ? 0 : stale.length, stamped,
+    },
   };
 }
 
 module.exports = {
-  MAX_BYTES, EXPIRE_DAYS, EXTENSION_ORIGIN,
-  fromTailnet, allowedWriter, toRecord, idsOf, dayOf, append, readDay, readRecent, prune, fold,
+  MAX_BYTES, EXPIRE_DAYS, MIN_COVERAGE, EXTENSION_ORIGIN,
+  fromTailnet, allowedWriter, toRecord, idsOf, dayOf, append, readDay, readRecent, prune, isAllNewestFirst, fold,
 };

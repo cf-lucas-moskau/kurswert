@@ -57,9 +57,13 @@ runOnSite('mobile.de', async (visit) => {
     try {
       page = await visit(newestUrl(pg), extractSrp);
     } catch (e) {
-      if (!(e instanceof SiteStop)) throw e;
-      stopped = e;
-      break;
+      if (e.noData) {
+        page = null;
+      } else {
+        if (!(e instanceof SiteStop)) throw e;
+        stopped = e;
+        break;
+      }
     }
     for (const ad of page?.searchResults.items || []) {
       if (!ad.id || seen.has(ad.id)) continue;
