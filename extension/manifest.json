@@ -1,0 +1,16 @@
+{
+  "manifest_version": 3,
+  "name": "Kurswert capture",
+  "version": "1.0",
+  "description": "Saves the mobile.de listings you open to your Kurswert dashboard.",
+  "host_permissions": ["http://100.75.11.36:8090/*"],
+  "background": { "service_worker": "background.js" },
+  "action": { "default_title": "Kurswert capture" },
+  "content_scripts": [
+    {
+      "matches": ["https://suchen.mobile.de/*", "https://www.mobile.de/*"],
+      "js": ["flight.js", "content.js"],
+      "run_at": "document_idle"
+    }
+  ]
+}

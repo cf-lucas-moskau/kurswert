@@ -1,110 +1,152 @@
-// Shared browser management for mobile.de scraping.
+// Browsing a marketplace the way a person does: one visible Chrome with one
+// profile per site, kept between runs (cookies, consent, history), a single
+// tab, a visit to the start page first, several seconds per page with longer
+// breaks now and then, and no more pages per day than a person clicking
+// through the listings into a spreadsheet would open.
 //
-// mobile.de sits behind Akamai bot protection. What gets through, and what
-// does not, is documented in LEARNINGS.md. Short version: real headed Chrome
-// with a fresh profile passes; the same session gets rate-limited after
-// roughly 40 page loads, so we rotate to a brand-new profile every
-// ROTATE_AFTER pages and whenever a block or the "new search experience"
-// A/B variant shows up.
+// When the site pushes back (403, 429, a challenge or a page without listing
+// data) we stop for the day and record it in site_sessions.json: no retries
+// with fresh profiles, no backoff loops. The scripts keep what they have and
+// resume from their checkpoints next run. See LEARNINGS.md.
 const { chromium } = require('playwright');
-const fs = require('fs');
 const path = require('path');
+const { DATA, dataFile } = require('./paths');
+const sessions = require('./site_session');
 
-// Each site gets its own profiles dir so two scrapers (mobile.de details and
-// AutoScout24, say) can run at once without deleting each other's profiles.
-const DEFAULTS = { profilesDir: path.join(__dirname, '..', 'profiles'), warmup: 'https://www.mobile.de/' };
-const ROTATE_AFTER = 15;
+const SITES = {
+  'mobile.de': {
+    start: 'https://www.mobile.de/',
+    pause: [6000, 14000],
+    breakEvery: [10, 20],
+    breakMs: [45000, 120000],
+    pagesPerDay: Number(process.env.MOBILE_PAGES_PER_DAY || 100),
+  },
+  autoscout24: {
+    start: 'https://www.autoscout24.de/',
+    pause: [3000, 6000],
+    breakEvery: null,
+    pagesPerDay: Number(process.env.AS24_PAGES_PER_DAY || Infinity),
+  },
+};
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-const jitter = () => 3000 + Math.random() * 3000;
+const between = ([lo, hi]) => lo + Math.random() * (hi - lo);
 
-const browser = { ctx: null, page: null, profileNum: 0, pagesSinceLaunch: 0, ...DEFAULTS };
+class SiteStop extends Error {
+  constructor(message, blocked) {
+    super(message);
+    this.blocked = blocked;
+  }
+}
 
-// opts.profilesDir / opts.warmup stick for later rotations within this process
-async function launchBrowser(opts = {}) {
-  Object.assign(browser, opts);
-  if (browser.ctx) await browser.ctx.close().catch(() => null);
-  browser.profileNum++;
-  browser.pagesSinceLaunch = 0;
-  const dir = path.join(browser.profilesDir, `profile-${browser.profileNum}`);
-  fs.rmSync(dir, { recursive: true, force: true });
-  browser.ctx = await chromium.launchPersistentContext(dir, {
+async function openSite(site) {
+  const cfg = SITES[site];
+  const state = sessions.today(site);
+  if (state.stopped) throw new SiteStop(`stopped earlier today (${state.stopped.reason}), resuming tomorrow`, true);
+  if (state.pages >= cfg.pagesPerDay) throw new SiteStop(`page budget for today used (${state.pages}/${cfg.pagesPerDay}), resuming tomorrow`, false);
+
+  const ctx = await chromium.launchPersistentContext(path.join(DATA, 'browser', site), {
     channel: 'chrome',
     headless: false,
     viewport: { width: 1400, height: 900 },
     locale: 'de-DE',
-    args: ['--disable-blink-features=AutomationControlled'],
   });
-  browser.page = browser.ctx.pages()[0] || (await browser.ctx.newPage());
-  // warm up on the homepage like a normal visitor
-  await browser.page.goto(browser.warmup, { waitUntil: 'domcontentloaded', timeout: 60000 }).catch(() => null);
-  await sleep(2500 + Math.random() * 2000);
-  console.log(`  (browser profile ${browser.profileNum} ready)`);
-}
+  const page = ctx.pages()[0] || (await ctx.newPage());
+  let pagesThisRun = 0;
+  let nextBreak = cfg.breakEvery && Math.round(between(cfg.breakEvery));
 
-async function closeBrowser() {
-  if (browser.ctx) await browser.ctx.close().catch(() => null);
-  fs.rmSync(browser.profilesDir, { recursive: true, force: true });
-}
+  const stop = async (reason, url) => {
+    const shot = dataFile(`fail-${site}-${Date.now()}.png`);
+    await page.screenshot({ path: shot }).catch(() => null);
+    state.stopped = { at: new Date().toISOString(), reason, url, screenshot: shot };
+    sessions.save(site, state);
+    return new SiteStop(`${reason} on ${url}: stopping ${site} for today, resuming tomorrow (screenshot ${shot})`, true);
+  };
 
-// Navigate to url and run extractFn (a serializable function) in the page.
-// Returns whatever extractFn returns once it is truthy. Handles 403s,
-// soft-blocks and the new-experience A/B redirect by rotating profiles.
-async function getPageState(url, extractFn) {
-  if (browser.pagesSinceLaunch >= ROTATE_AFTER) {
-    console.log('  (proactive profile rotation)');
-    await launchBrowser();
-  }
-  for (let attempt = 1; attempt <= 8; attempt++) {
-    let status = 0;
+  // a page load as a person makes it: pause first, count it against the day
+  const load = async (url) => {
+    if (state.pages >= cfg.pagesPerDay) throw new SiteStop(`page budget for today used (${state.pages}/${cfg.pagesPerDay}), resuming tomorrow`, false);
+    if (pagesThisRun > 0) {
+      if (nextBreak && pagesThisRun >= nextBreak) {
+        const ms = between(cfg.breakMs);
+        console.log(`  (break ${Math.round(ms / 1000)}s)`);
+        await sleep(ms);
+        nextBreak = pagesThisRun + Math.round(between(cfg.breakEvery));
+      } else {
+        await sleep(between(cfg.pause));
+      }
+    }
+    pagesThisRun++;
+    state.pages++;
+    sessions.save(site, state);
+    let resp;
     try {
-      const resp = await browser.page.goto(url, { waitUntil: 'domcontentloaded', timeout: 60000 });
-      status = resp.status();
-      // 410 Gone / 404 = listing permanently removed (sold/deleted) — don't retry
-      if (status === 410 || status === 404) {
-        const err = new Error(`gone:${status}`);
-        err.gone = true;
-        throw err;
-      }
-      if (status === 200) {
-        await browser.page.waitForFunction(extractFn, { timeout: 20000 }).catch(() => null);
-        const result = await browser.page.evaluate(extractFn);
-        if (result) {
-          browser.pagesSinceLaunch++;
-          browser.consecutiveBlocks = 0; // IP flag has cleared
-          return result;
-        }
-        const title = await browser.page.title().catch(() => '?');
-        if (title.includes('PKW-Suche')) {
-          // this profile was assigned the new search experience (A/B test),
-          // which lacks the embedded state — a new profile rerolls the assignment
-          console.log('  landed in new search experience, rotating profile');
-          await sleep(3000);
-          await launchBrowser();
-          continue;
-        }
-        console.log(`  no data extracted (title="${title}")`);
-      }
+      resp = await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 60000 });
     } catch (e) {
-      if (e.gone) throw e; // permanently removed — let the caller mark it gone
-      console.log(`  nav error: ${e.message.split('\n')[0]}`);
+      console.log(`  nav error: ${e.message.split('\n')[0]}, trying once more`);
+      await sleep(between(cfg.pause));
+      resp = await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 60000 }).catch(() => null);
+      if (!resp) throw await stop('page did not load twice', url);
     }
-    if ((status === 403 && attempt >= 2) || attempt >= 3) {
-      // When fresh profiles keep getting 403, the block is IP-level, not
-      // session-level — rotating faster won't help. Back off progressively
-      // (up to 8 min) so the IP flag can decay; reset once a 200 comes through.
-      browser.consecutiveBlocks = (browser.consecutiveBlocks || 0) + 1;
-      const backoff = Math.min(30000 * browser.consecutiveBlocks, 480000);
-      console.log(`  retry ${attempt}/8 (status ${status}), rotating + backoff ${Math.round(backoff / 1000)}s (consec blocks ${browser.consecutiveBlocks})`);
-      await sleep(backoff);
-      await launchBrowser();
-    } else {
-      const cooldown = status === 403 ? 30000 : 8000 * attempt;
-      console.log(`  retry ${attempt}/8 (status ${status}), cooling down ${Math.round(cooldown / 1000)}s`);
-      await sleep(cooldown);
+    let status = resp.status();
+    if (status === 403 || status === 429) {
+      // single 403s (6.11., 12.11.) cleared after one reload 30s later, as a person would try
+      console.log(`  HTTP ${status}, reloading once in 30s`);
+      await sleep(30000);
+      state.pages++;
+      sessions.save(site, state);
+      status = (await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 60000 }).catch(() => null))?.status() ?? 0;
+      if (status === 403 || status === 429) throw await stop(`HTTP ${status}`, url);
+      if (status === 0) throw await stop('page did not load after a 403', url);
     }
+    return status;
+  };
+
+  // Load url and return what extractFn (run in the page) finds once truthy.
+  async function visit(url, extractFn) {
+    const status = await load(url);
+    // 410 Gone / 404 = listing removed (sold/deleted): the caller marks it gone
+    if (status === 410 || status === 404) {
+      const err = new Error(`gone:${status}`);
+      err.gone = true;
+      throw err;
+    }
+    if (status !== 200) throw await stop(`HTTP ${status}`, url);
+    await page.waitForFunction(extractFn, { timeout: 20000 }).catch(() => null);
+    const result = await page.evaluate(extractFn);
+    if (result) return result;
+    const title = await page.title().catch(() => '?');
+    throw await stop(`no listing data (title "${title}")`, url);
   }
-  throw new Error(`failed to load ${url}`);
+
+  try {
+    await load(cfg.start);
+    // the consent banner, answered once like a visitor does; the profile keeps it
+    await page.getByRole('button', { name: /^(Einverstanden|Alle akzeptieren)$/i }).first()
+      .click({ timeout: 5000 }).catch(() => null);
+  } catch (e) {
+    await ctx.close().catch(() => null);
+    throw e;
+  }
+  console.log(`  (${site}: browser ready, ${state.pages}/${cfg.pagesPerDay} pages used today)`);
+  return { visit, close: () => ctx.close().catch(() => null) };
 }
 
-module.exports = { launchBrowser, closeBrowser, getPageState, sleep, jitter };
+// Runs work(visit) in a session on site. A SiteStop ends the work cleanly: the
+// script's own finally saves its checkpoint, and a block exits BLOCKED_EXIT so
+// the nightly moves on to the other sources.
+async function runOnSite(site, work) {
+  let session;
+  try {
+    session = await openSite(site);
+    await work(session.visit);
+  } catch (e) {
+    if (!(e instanceof SiteStop)) throw e;
+    console.log(`${site}: ${e.message}`);
+    if (e.blocked) process.exitCode = sessions.BLOCKED_EXIT;
+  } finally {
+    await session?.close();
+  }
+}
+
+module.exports = { runOnSite, SiteStop };

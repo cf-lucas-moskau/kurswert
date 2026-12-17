@@ -1,19 +1,22 @@
-// Scrapes all search-result listings for one make from mobile.de.
+// Sweeps all search-result listings for one make from mobile.de.
 //
-// Data source is the __INITIAL_STATE__ JSON embedded in every classic
-// search-results page — no HTML parsing. The search is split into price
-// segments because mobile.de caps pagination at 50 pages; segments that are
-// still too big get split recursively. Progress is checkpointed after every
-// page, so the script can be killed and rerun and it resumes where it left off.
+// Data source is the listing data embedded in every search-results page (see
+// mobile_parse.js). The search is split into price segments because mobile.de caps
+// pagination at 50 pages; segments that are still too big get split
+// recursively. A sweep spans as many runs as the daily page budget needs
+// (src/browser.js): progress is checkpointed after every page and the next run
+// continues where the last one stopped. When a sweep completes, listings it
+// never saw (sold or deleted) are dropped from raw_ads.json and the next run
+// starts a new sweep.
 //
 // Usage:
 //   node src/scrape.js              # Tesla (make id 135)
 //   MAKE_ID=3500 node src/scrape.js # BMW
-// Fresh run: delete data/raw_ads.json and data/progress.json first.
+// Start over: delete data/raw_ads.json and data/progress.json.
 const fs = require('fs');
 const path = require('path');
-const { launchBrowser, closeBrowser, getPageState, sleep, jitter } = require('./browser');
-const { extractSrp } = require('./srp');
+const { runOnSite } = require('./browser');
+const { extractSrp } = require('./mobile_parse');
 
 const MAKE_ID = process.env.MAKE_ID || '135'; // 135 = Tesla
 const { DATA } = require('./paths');
@@ -28,7 +31,19 @@ if (fs.existsSync(RAW)) {
   for (const ad of JSON.parse(fs.readFileSync(RAW, 'utf8'))) ads.set(ad.id, ad);
   console.log(`resumed with ${ads.size} ads`);
 }
-const progress = fs.existsSync(PROGRESS) ? JSON.parse(fs.readFileSync(PROGRESS, 'utf8')) : {};
+// { sweepStartedAt, cuts, segments: { "min:max": { split, numPages, lastPage, done } }, done }
+let progress = fs.existsSync(PROGRESS) ? JSON.parse(fs.readFileSync(PROGRESS, 'utf8')) : { done: true };
+if (!progress.segments && !progress.done) {
+  // checkpoint from before multi-night sweeps: segment entries at the top
+  // level, no sweep start, so this sweep cannot tell what went unseen
+  const segments = {};
+  for (const [key, s] of Object.entries(progress)) segments[key] = s.done ? { done: true } : { split: false, ...s };
+  progress = { sweepStartedAt: null, cuts: null, segments };
+}
+if (progress.done) {
+  progress = { sweepStartedAt: new Date().toISOString(), cuts: null, segments: {} };
+  console.log('starting a new sweep');
+}
 
 function saveState() {
   fs.writeFileSync(RAW, JSON.stringify([...ads.values()]));
@@ -51,78 +66,78 @@ function searchUrl({ min, max, page }) {
 }
 
 function collect(sr) {
+  const seenAt = new Date().toISOString();
   let added = 0;
   for (const item of sr.items || []) {
     if (!item.id) continue;
     if (!ads.has(item.id)) added++;
-    ads.set(item.id, item);
+    ads.set(item.id, { ...item, seenAt });
   }
   return added;
 }
 
-async function scrapeSegment(min, max) {
-  const key = `${min ?? ''}:${max ?? ''}`;
-  if (progress[key]?.done) {
-    console.log(`segment p=${key} already done, skipping`);
-    return;
+async function scrapeSegment(visit, min, max) {
+  const key = `${min}:${max}`;
+  const seg = (progress.segments[key] ||= {});
+  if (seg.done) return;
+  if (seg.split == null) {
+    const sr = (await visit(searchUrl({ min, max, page: 1 }), extractSrp)).searchResults;
+    collect(sr);
+    Object.assign(seg, { split: sr.numResultsTotal > MAX_SAFE_RESULTS && max - min > 1, numPages: sr.numPages, lastPage: 1 });
+    saveState();
+    console.log(`segment p=${key} -> ${sr.numResultsTotal} results, ${sr.numPages} pages`);
+  } else {
+    console.log(`segment p=${key}: resuming after page ${seg.lastPage}/${seg.numPages}`);
   }
-  const first = await getPageState(searchUrl({ min, max, page: 1 }), extractSrp);
-  const sr = first.searchResults;
-  console.log(`segment p=${key} -> ${sr.numResultsTotal} results, ${sr.numPages} pages`);
-  if (sr.numResultsTotal > MAX_SAFE_RESULTS && max - min > 1) {
+  if (seg.split) {
     const mid = Math.floor((min + max) / 2);
-    await scrapeSegment(min, mid);
-    await scrapeSegment(mid + 1, max);
-    progress[key] = { done: true };
-    saveState();
-    return;
-  }
-  collect(sr);
-  const startPage = Math.max(2, (progress[key]?.lastPage || 1) + 1);
-  for (let p = startPage; p <= sr.numPages; p++) {
-    await sleep(jitter());
-    const next = (await getPageState(searchUrl({ min, max, page: p }), extractSrp)).searchResults;
-    if (next.page !== p) {
-      console.log(`  ! asked page ${p}, got ${next.page} — stopping segment`);
-      break;
+    await scrapeSegment(visit, min, mid);
+    await scrapeSegment(visit, mid + 1, max);
+  } else {
+    for (let p = seg.lastPage + 1; p <= seg.numPages; p++) {
+      const next = (await visit(searchUrl({ min, max, page: p }), extractSrp)).searchResults;
+      if (next.page !== p) {
+        console.log(`  ! asked page ${p}, got ${next.page}, ending segment`);
+        break;
+      }
+      const added = collect(next);
+      seg.lastPage = p;
+      saveState();
+      console.log(`  page ${p}/${seg.numPages}: +${added} (total unique ${ads.size})`);
     }
-    const added = collect(next);
-    progress[key] = { lastPage: p, numPages: sr.numPages };
-    saveState();
-    console.log(`  page ${p}/${sr.numPages}: +${added} (total unique ${ads.size})`);
   }
-  progress[key] = { done: true };
+  progress.segments[key] = { done: true };
   saveState();
 }
 
-(async () => {
-  await launchBrowser();
+runOnSite('mobile.de', async (visit) => {
   try {
-    // read price percentiles from an unsegmented first page to build segments
-    const probe = await getPageState(searchUrl({ page: 1 }), extractSrp);
-    const total = probe.searchResults.numResultsTotal;
-    console.log(`${total} listings total for make ${MAKE_ID}`);
-    let segments = [[0, 10000000]];
-    if (total > MAX_SAFE_RESULTS) {
+    if (!progress.cuts) {
+      // price percentiles from an unsegmented first page shape the segments
+      const probe = await visit(searchUrl({ page: 1 }), extractSrp);
+      const total = probe.searchResults.numResultsTotal;
+      console.log(`${total} listings total for make ${MAKE_ID}`);
       const pct = Object.assign({}, ...(probe.aggregations?.p || []));
       // the new search experience exposes no price percentiles; fall back to
       // fixed Tesla-shaped cuts (oversized segments still split recursively)
       const fromAgg = [pct['25.0'], pct['50.0'], pct['75.0'], pct['95.0']].filter(Boolean);
-      const cuts = (fromAgg.length ? fromAgg : [22000, 28000, 35000, 45000])
-        .map((v) => Math.round(parseFloat(v)));
-      segments = [];
-      let lo = 0;
-      for (const cut of cuts) {
-        segments.push([lo, cut]);
-        lo = cut + 1;
-      }
-      segments.push([lo, 10000000]);
+      progress.cuts = total > MAX_SAFE_RESULTS
+        ? (fromAgg.length ? fromAgg : [22000, 28000, 35000, 45000]).map((v) => Math.round(parseFloat(v)))
+        : [];
+      saveState();
     }
-    for (const [min, max] of segments) await scrapeSegment(min, max);
-    console.log(`\nDONE: ${ads.size} unique listings in ${RAW}`);
-    console.log('next: node src/build_csv.js');
+    let lo = 0;
+    for (const cut of [...progress.cuts, 10000000]) {
+      await scrapeSegment(visit, lo, cut);
+      lo = cut + 1;
+    }
+    let dropped = 0;
+    if (progress.sweepStartedAt) {
+      for (const [id, ad] of ads) if (!(ad.seenAt >= progress.sweepStartedAt)) { ads.delete(id); dropped++; }
+    }
+    progress.done = true;
+    console.log(`\nSWEEP DONE: ${ads.size} unique listings in ${RAW}, dropped ${dropped} no longer listed`);
   } finally {
     saveState();
-    await closeBrowser();
   }
-})();
+});

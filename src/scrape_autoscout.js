@@ -13,7 +13,7 @@
 // Fresh run: delete data/raw_ads_as24.json and data/progress_as24.json first.
 const fs = require('fs');
 const path = require('path');
-const { launchBrowser, closeBrowser, getPageState, sleep, jitter } = require('./browser');
+const { runOnSite } = require('./browser');
 
 const { DATA } = require('./paths');
 const RAW = path.join(DATA, 'raw_ads_as24.json');
@@ -107,18 +107,18 @@ function toAd(l) {
   };
 }
 
-async function scrapeSegment(min, max) {
+async function scrapeSegment(visit, min, max) {
   const key = `${min}:${max}`;
   if (progress[key]?.done) {
     console.log(`segment ${key} already done, skipping`);
     return;
   }
-  const first = await getPageState(searchUrl({ min, max, page: 1 }), extractList);
+  const first = await visit(searchUrl({ min, max, page: 1 }), extractList);
   console.log(`segment ${key} -> ${first.numberOfResults} results, ${first.numberOfPages} pages`);
   if (first.numberOfPages >= MAX_PAGES && max - min > 1) {
     const mid = Math.floor((min + max) / 2);
-    await scrapeSegment(min, mid);
-    await scrapeSegment(mid + 1, max);
+    await scrapeSegment(visit, min, mid);
+    await scrapeSegment(visit, mid + 1, max);
     progress[key] = { done: true };
     saveState();
     return;
@@ -126,8 +126,7 @@ async function scrapeSegment(min, max) {
   for (const l of first.listings) ads.set(`as24:${l.id}`, toAd(l));
   const startPage = Math.max(2, (progress[key]?.lastPage || 1) + 1);
   for (let p = startPage; p <= first.numberOfPages; p++) {
-    await sleep(jitter());
-    const next = await getPageState(searchUrl({ min, max, page: p }), extractList);
+    const next = await visit(searchUrl({ min, max, page: p }), extractList);
     if (next.page !== p) {
       console.log(`  ! asked page ${p}, got ${next.page} — stopping segment`);
       break;
@@ -142,18 +141,13 @@ async function scrapeSegment(min, max) {
   saveState();
 }
 
-(async () => {
-  await launchBrowser({
-    profilesDir: path.join(__dirname, '..', 'profiles-as24'),
-    warmup: 'https://www.autoscout24.de/',
-  });
+runOnSite('autoscout24', async (visit) => {
   try {
     // fixed Tesla-shaped bands; oversized ones are halved recursively
     const cuts = [0, 20000, 28000, 36000, 50000, 10000000];
-    for (let i = 0; i < cuts.length - 1; i++) await scrapeSegment(cuts[i] === 0 ? 0 : cuts[i] + 1, cuts[i + 1]);
+    for (let i = 0; i < cuts.length - 1; i++) await scrapeSegment(visit, cuts[i] === 0 ? 0 : cuts[i] + 1, cuts[i + 1]);
     console.log(`\nDONE: ${ads.size} unique listings in ${RAW}`);
   } finally {
     saveState();
-    await closeBrowser();
   }
-})();
+});

@@ -15,17 +15,24 @@ Verified by trying each one:
 3. Headed real Chrome (`channel: 'chrome'`, `headless: false`, fresh persistent profile, `--disable-blink-features=AutomationControlled`) passes cleanly.
 4. But a passing session gets rate-limited after roughly 40 page loads: hard 403s that persist for at least 15 minutes on that session. The block is tied to the browser profile (cookies), not the IP. A brand-new profile directory passes again immediately, from the same IP, even on the exact URL that was just blocked.
 
-Consequences baked into `src/browser.js`:
+Until Dec 2026 `src/browser.js` answered this by rotating to a fresh profile every 15 pages and on every block. That is dodging a rate limit, not using the site like a person, and it was removed.
 
-- Rotate to a fresh profile directory every 15 page loads, before Akamai gets suspicious.
-- On a 403, retry once, then rotate instead of waiting out the cooldown.
-- 3-6s randomized delay between page loads, and a homepage warm-up visit after each launch.
+**Update Dec 2026:** on 2026-12-16 at 01:50 UTC the nightly got a 403 on page 3 of the 35001:45000 segment, about 88 search pages into a run that matched the previous 50 nights in volume and pacing. Every fresh profile after that got 403 too: 7 rotations with backoff up to 210s, then a rerun that rotated through 8 more profiles on the very first URL, knocking for 35 minutes in all. Eight hours later a single fresh Playwright Chrome still got the 403 (`server: AkamaiGHost`) on the homepage. The earlier 403s in the log (6.11., 12.11.) were single ones that cleared after a 30s cooldown on the same profile, which is why `browser.js` still reloads a 403 once after 30s before stopping. The failure on 29.10. was unrelated (playwright missing from node_modules). Since then mobile.de refuses any Playwright-driven Chrome on the very first request, the homepage, with "Zugriff verweigert / Access denied" (Akamai, error ref shown on the page). Verified 2026-12-17 10:38 CET from the same IP within two minutes: Playwright + fresh profile + masking flag = 403; Playwright + no masking (`navigator.webdriver` true) = 403; plain Chrome started by hand with a fresh profile = homepage loads. The block is on the automated browser, not the IP or the pacing.
+
+What `src/browser.js` does now, and what we deliberately do not do:
+
+- One persistent profile per site in `<data>/browser/<site>`, kept between runs: cookies, consent, history.
+- No `--disable-blink-features=AutomationControlled`: `navigator.webdriver` stays true, so the site can see it is automated. AutoScout24 serves it normally (verified 2026-12-17, 6 pages).
+- One tab, start page first, 6-14s per page on mobile.de plus a 45-120s break every 10-20 pages.
+- A daily page budget per site (`MOBILE_PAGES_PER_DAY`, default 100; `AS24_PAGES_PER_DAY`, default unlimited), shared by every script through `<data>/site_sessions.json`.
+- On a 403 or 429 that survives one reload 30s later, a challenge, or a page without listing data: screenshot to `<data>/fail-<site>-*.png`, mark the site stopped for the day, exit 75. No further retries, no new profiles. The nightly skips that site's remaining steps and carries on.
+- Out of bounds: proxies or IP rotation, stealth or fingerprint plugins, CAPTCHA solving, anything else that hides automation. If the site blocks the honest version, report it; don't escalate.
 
 ## The A/B test trap
 
 Fresh profiles are randomly assigned to mobile.de's new search experience (title contains "PKW-Suche", breadcrumb "Meine Pkw-Suche", plus a GDPR consent wall). That page renders results client-side and does NOT expose `__INITIAL_STATE__.search`. It looks like a soft-block but is just an experiment bucket. Detection: HTTP 200 but no search state and title contains "PKW-Suche". Fix: rotate to a new profile, which rerolls the assignment. The classic experience has been the common bucket so far; a couple of rerolls always landed there.
 
-**Update Oct 2026:** the new experience is now served to every profile, so rerolling no longer helps. The data is still in the HTML: the Next.js RSC flight payload sits in inline `<script>self.__next_f.push([1,"..."])</script>` tags. Search pages carry an object `{"numResultsTotal":N,"listings":[...],"pageNumber":P}` (same `attr` codes as before, price under `price.grs.amount`, titles only in the rendered card props next to each `listingId`). Detail pages carry the full ad as a `"listing":{...}` prop, with the seller description split into a separate text row referenced as `"$<id>"` (`<id>:T<hex byte length>,<text>`). Read the script tags, not the `self.__next_f` array: after hydration Next.js swaps `push` for a callback and later chunks never reach the array. `src/scrape.js` and `src/fetch_details.js` map both back to the classic shapes.
+**Update Oct 2026:** the new experience is now served to every profile, so rerolling no longer helps. The data is still in the HTML: the Next.js RSC flight payload sits in inline `<script>self.__next_f.push([1,"..."])</script>` tags. Search pages carry an object `{"numResultsTotal":N,"listings":[...],"pageNumber":P}` (same `attr` codes as before, price under `price.grs.amount`, titles only in the rendered card props next to each `listingId`). Detail pages carry the full ad as a `"listing":{...}` prop, with the seller description split into a separate text row referenced as `"$<id>"` (`<id>:T<hex byte length>,<text>`). Read the script tags, not the `self.__next_f` array: after hydration Next.js swaps `push` for a callback and later chunks never reach the array. `src/mobile_parse.js` maps both back to the classic shapes; the scrapers run it in the page, the dashboard server on pages captured by the browser extension.
 
 ## Where the data lives
 
@@ -60,7 +67,7 @@ Note: results include EU-wide inventory, not just Germany. Filter on the country
 
 - Both scrapers checkpoint after every page/ad and resume on rerun. Kill them freely.
 - Expect a listing count drift of a few ads over a run (listings appear/disappear live).
-- Detail fetching costs ~4-5s per ad plus a rotation pause every 15 ads: budget ~2.5h per 1500 ads.
+- At human pace a mobile.de page costs ~15-20s on average including breaks, so the default 100-page day is about half an hour. A full sweep is ~100 search pages and spans about two nights next to value-newest and the new cars' detail pages; `scrape.js` drops listings a completed sweep never saw.
 - Raw JSON is kept (`data/raw_ads.json`, `data/raw_details.json`) so CSV columns can be changed without re-scraping.
 - Chrome windows are visible while scraping (headless gets blocked). Don't interact with them.
 
@@ -74,4 +81,4 @@ Note: results include EU-wide inventory, not just Germany. Filter on the country
 
 ## If it breaks
 
-Check in this order: (1) screenshot in `fail-*.png` — is it a consent wall, a captcha, or a redesign? (2) Does `window.__INITIAL_STATE__` still exist on a manually opened results page? If mobile.de moves the SRP fully to the new experience, the extraction functions in `src/scrape.js` (`extractSrp`) and `src/fetch_details.js` (`extractVip`) need new state paths — find them via DevTools on a listing page. The rotation/retry machinery in `src/browser.js` should survive a redesign untouched.
+Check in this order: (1) screenshot in `fail-*.png` — is it a consent wall, a captcha, or a redesign? (2) Open a results page by hand: does the flight payload still carry `{"numResultsTotal"` and a listing page `"listing":{`? If not, `parseSrp` / `parseVip` in `src/mobile_parse.js` need the new shape; find it via DevTools. `src/browser.js` should survive a redesign untouched.

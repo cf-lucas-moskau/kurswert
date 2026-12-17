@@ -9,7 +9,7 @@ Median error against asking prices is 3.4% in cross-validation (Model Y 2.7%, Mo
 ```bash
 npm install
 npx playwright install chrome   # only if Chrome isn't installed
-npm run scrape                  # mobile.de, all Tesla listings -> data/raw_ads.json (~15 min)
+npm run scrape                  # mobile.de, all Tesla listings -> data/raw_ads.json (resumable sweep, daily page budget)
 npm run scrape-as24             # AutoScout24, 8 EU countries -> data/raw_ads_as24.json (~20 min)
 npm run details                 # mobile.de detail pages: descriptions, damage field (~4-5 s per car)
 npm run label                   # AI labels for trim, damage, battery, import, fleet use (needs ANTHROPIC_API_KEY)

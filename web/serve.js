@@ -1,6 +1,6 @@
 // Server for the dealer dashboard. Serves this directory, the JSON feeds from
-// the data dir (src/paths.js), the seen-state API and the offer-sending
-// automation. Run: node web/serve.js
+// the data dir (src/paths.js), the seen-state API, the capture endpoint for
+// the browser extension and the offer-sending automation. Run: node web/serve.js
 //   http://localhost:8080 (override with HOST and PORT)
 // Offer sending is on only when bound to localhost, since anyone who can reach
 // the server could otherwise message sellers. OFFERS=1 or OFFERS=0 overrides.
@@ -10,6 +10,7 @@ const path = require('path');
 const { spawn } = require('child_process');
 const { dataFile } = require('../src/paths');
 const Seen = require('./seen');
+const Captures = require('../src/captures');
 
 const DIR = __dirname;
 const ROOT = path.join(__dirname, '..');
@@ -76,10 +77,49 @@ function sendOffer(req, res) {
   });
 }
 
+// Pages Lucas's browser captured (extension/, src/captures.js). Only from the
+// tailnet; the badge count is distinct listings saved today.
+const CAPTURES = dataFile('captures');
+const savedToday = { day: null, ids: new Set() };
+function todayIds() {
+  const day = Captures.dayOf(new Date().toISOString());
+  if (savedToday.day !== day) {
+    savedToday.day = day;
+    savedToday.ids = new Set(Captures.readDay(CAPTURES, day).flatMap(Captures.idsOf));
+  }
+  return savedToday.ids;
+}
+
+// POST /api/capture  { url, flight } -> { kind, listings, today }
+// GET  /api/capture  -> { today }
+function capture(req, res) {
+  if (!Captures.fromTailnet(req.socket.remoteAddress)) return json(res, 403, { error: 'captures are accepted over Tailscale only' });
+  if (req.method === 'GET') return json(res, 200, { today: todayIds().size });
+  if (req.method !== 'POST') return json(res, 405, { error: 'POST a capture' });
+  const chunks = [];
+  let size = 0;
+  req.on('data', (c) => {
+    size += c.length;
+    if (size <= Captures.MAX_BYTES) chunks.push(c);
+  });
+  req.on('end', () => {
+    if (size > Captures.MAX_BYTES) return json(res, 413, { error: `capture over ${Captures.MAX_BYTES} bytes` });
+    let body;
+    try { body = JSON.parse(Buffer.concat(chunks).toString('utf8')); } catch { return json(res, 400, { error: 'body must be JSON' }); }
+    const record = Captures.toRecord(body, new Date().toISOString());
+    if (record.error) return json(res, 422, { error: record.error });
+    Captures.append(CAPTURES, record);
+    const ids = todayIds();
+    for (const id of Captures.idsOf(record)) ids.add(id);
+    json(res, 200, { kind: record.kind, listings: Captures.idsOf(record).length, today: ids.size });
+  });
+}
+
 http
   .createServer((req, res) => {
     const rel = decodeURIComponent(req.url.split('?')[0]);
     if (rel === '/api/config') return json(res, 200, { offers: OFFERS });
+    if (rel === '/api/capture') return capture(req, res);
     if (rel === '/api/seen') {
       if (req.method === 'POST') return markSeen(req, res);
       return json(res, 200, seen);
