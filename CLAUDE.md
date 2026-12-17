@@ -10,7 +10,8 @@ drives everything through you — when they ask to "refresh", "add new cars",
 
 - `src/` — the scraper (Playwright, headed Chrome). Reads listings and detail pages.
 - `pricing/` — the valuation engine, trainer, evaluator, AI labeling, offer sender.
-- `web/` — the dashboard (static page + tiny server: feeds, seen state, send-offer).
+- `web/` — the dashboard (static page + tiny server: feeds, seen state, send-offer, captures).
+- `extension/` — Chrome extension that captures the mobile.de pages Lucas opens himself.
 - `data/` — all scraped + generated data, including `model.json` and the
   dashboard feeds `valuations.json`, `newest.json`, `dealer.json` (gitignored;
   regenerate on a fresh clone). `KURSWERT_DATA` points every script and the
@@ -41,9 +42,9 @@ alone; don't try to run headless.
 ## The pipeline (run in this order)
 
 ```
-npm run scrape        # 1. all German+EU Tesla listings -> data/raw_ads.json  (~15 min, resumable)
+npm run scrape        # 1. all German+EU Tesla listings -> data/raw_ads.json  (a sweep spans ~2 days' page budget, resumable)
 npm run scrape-as24   # 1b. AutoScout24 Teslas (8 EU countries) -> data/raw_ads_as24.json (~20 min)
-npm run details       # 2. visit each detail page for descriptions -> data/raw_details.json (~4-5s/car, resumable)
+npm run details       # 2. visit each detail page for descriptions -> data/raw_details.json (within the day's page budget, resumable)
 npm run label         # 3. AI-label trims + damage from descriptions -> data/labels.json (needs API key; resumable)
 npm run train         # 4. train the market model -> data/model.json, data/valuations.json
 npm run value-newest  # 5. fetch freshest arrivals + value them -> data/newest.json
@@ -51,14 +52,35 @@ DEALER_URL=... npm run scrape-dealer # 6. scrape + value a dealer's own inventor
 npm run serve         # 7. dashboard at http://localhost:8080
 ```
 
-`npm run nightly` runs the whole refresh unattended (resets, both scrapes,
-value-newest, details, label, train), resumable via `data/nightly_state.json`,
-logging to `data/nightly.log` with a one-line summary at the end. It reads
+`npm run nightly` runs the whole refresh unattended (mobile.de value-newest,
+details and the next stretch of the sweep within the day's page budget, then
+the browser captures, AutoScout24 (a full scrape that replaces
+`raw_ads_as24.json` only when complete, so a block keeps yesterday's), label,
+train), resumable via
+`data/nightly_state.json`. If a site blocks us, its remaining steps are skipped
+(logged, in the summary line) and the rest still runs; it resumes next night.
+It logs to `data/nightly.log` with a one-line summary at the end. It reads
 `ANTHROPIC_API_KEY` from the environment or the gitignored `.env.local` in the
 repo root (as does `npm run label`), so labeling runs via the API; never print
 or commit that file.
 `--dry-run` logs the plan and changes nothing; `--fresh` restarts an
-unfinished run.
+unfinished run; `--only=captures,train` runs just those steps.
+
+**Browser captures.** Since mobile.de blocks automated Chrome (Dec 2026), the
+mobile.de data mainly comes from Lucas's own browsing: the extension in
+`extension/` (install: `extension/README.md`) reads the listing data of the
+mobile.de pages he opens and posts it to `/api/capture` on the dashboard
+server, which takes it only from Tailscale or localhost and only from the
+extension's own origin (its id is pinned by the `key` in the manifest; curl
+without an Origin works on localhost). Only Tesla listings with well-typed
+fields are kept, in `data/captures/<day>.jsonl`. The nightly's `captures` step
+(`npm run fold-captures`) folds the last 14 days into `raw_ads.json` /
+`raw_details.json` (newest observation per ad id wins), drops any mobile.de
+listing nobody has seen for 14 days as sold (scraped or captured alike; the
+sweep itself never deletes), deletes older capture files, takes a captured
+"newest first" results page as the New-arrivals order, and logs
+`mobile.de: N listings from captures`. The extension never makes requests or
+clicks of its own; keep it that way.
 
 Steps 2 and 3 are the data-quality layer and are the slowest. Steps 4-7 are fast
 and safe to re-run anytime. `npm run evaluate` prints the engine's accuracy;
@@ -66,10 +88,15 @@ and safe to re-run anytime. `npm run evaluate` prints the engine's accuracy;
 
 ## Common requests → what to do
 
-- **"Refresh the market / re-scrape"**: `npm run nightly` (it resets the
-  scrape checkpoints itself), or by hand `rm data/raw_ads.json data/progress.json`
-  and run steps 1→7. Details and labels for still-listed cars are keyed by id and
+- **"Refresh the market / re-scrape"**: `npm run nightly` (the mobile.de sweep
+  continues across nights and starts a new one when it completes), or by hand
+  run steps 1→7. Details and labels for still-listed cars are keyed by id and
   survive, so only new cars need re-fetching/labeling.
+- **"mobile.de blocks us" / summary says `mobile.de BLOCKED`**: the scrapers
+  stopped after a 403 survived one reload; the nightly finished on the browser
+  captures, AutoScout24 and the data it already had, and the next night tries
+  again. Don't rerun in a
+  loop and don't try other browsers, IPs or proxies. See LEARNINGS.md (Dec 2026).
 - **"Show me / get the newest cars" / "fetch the freshest"**: ALWAYS run the full
   four-step vetting, never just the fetch — the user wants every new arrival fully
   checked for damage and correct trim before it shows up as a deal:
@@ -129,9 +156,10 @@ across subagents in chunks of about 40, then `npm run label && npm run train`.
 
 - **Offers are real outbound messages.** `send_offer.js` is dry-run by default; a
   real send needs `SEND=1` plus explicit user confirmation for that specific car.
-- **Don't hammer mobile.de.** The scrapers already pace themselves and rotate
-  browser profiles (see LEARNINGS.md). Don't lower the delays or parallelize the
-  mobile.de scrapers.
+- **Use mobile.de like a person.** One persistent profile, human pacing, a daily
+  page budget, and a block stops mobile.de for the day (see LEARNINGS.md). Don't
+  lower the delays, raise the budget much, parallelize, rotate profiles, or add
+  proxies, stealth plugins or CAPTCHA solving.
 - **Scraper Chrome must stay headed.** Headless is detected and blocked.
 - Regenerated data and the trained model are gitignored — commit code and docs,
   not `data/`.
@@ -163,7 +191,9 @@ across subagents in chunks of about 40, then `npm run label && npm run train`.
 ## If something breaks
 
 - Scraper returns the search form instead of results, or 403s: read LEARNINGS.md
-  (Akamai bot protection, profile rotation, the A/B "new search experience" trap).
+  (Akamai bot protection, the Dec 2026 block of automated Chrome, the A/B
+  "new search experience" trap). `data/site_sessions.json` says whether a site
+  stopped us today and links the screenshot.
 - Valuations look wrong after a change: `npm test` (engine unit tests) and
   `npm run evaluate` (cross-validation + agreement with mobile.de's own ratings).
 - A "great deal" that's actually damaged: that's what the labeling layer prevents —

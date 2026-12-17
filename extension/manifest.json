@@ -1,0 +1,17 @@
+{
+  "manifest_version": 3,
+  "name": "Kurswert capture",
+  "version": "1.0",
+  "description": "Saves the mobile.de listings you open to your Kurswert dashboard.",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEArcKYwL1/T6NoZn24MrjELJ+Zyr5hB2jWG+8Dsz9GXi7aEfBnz/8hpSSIL9GB9Xk+Mv/uDmVuxQwEsuWq3bV8K7cHgBMOnGDliLk+/8DwpgUne+B7+ybUiAzfEy06Fr27HABbTHX/0VgyVkrIv4bQBTKiTsod33XLyqfYRqvTfupUWi1p1pnfTU14Ks0RdjN51mgCq7O0LsCWrD8U0R939PtYGyFwoDIsdM+bo5cMKVy5JJ2YpL5dAgLdviIr+tOW5xQN9+judhvdXXOyzogBDQ2ObLlL9VYaerr0UPUFFNvrIy2Y9OjNHrNf5k6/8FzY+Wzq7pU6JyEizMKZ4BdmpQIDAQAB",
+  "host_permissions": ["http://100.75.11.36:8090/*"],
+  "background": { "service_worker": "background.js" },
+  "action": { "default_title": "Kurswert capture" },
+  "content_scripts": [
+    {
+      "matches": ["https://suchen.mobile.de/*", "https://www.mobile.de/*"],
+      "js": ["flight.js", "content.js"],
+      "run_at": "document_idle"
+    }
+  ]
+}
